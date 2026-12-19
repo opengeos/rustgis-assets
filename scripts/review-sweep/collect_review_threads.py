@@ -64,6 +64,8 @@ BUCKETS = [
     ("defect-said-fixed", "bug or agents-md finding answered 'fixed in ...' without the outcome line: check on main"),
     ("fixed", "fixed with evidence: a short check on main"),
     ("uncategorized-said-fixed", "a thread with no category answered 'fixed', or marked addressed by CodeRabbit"),
+    ("defect-said-tracked", "bug or agents-md finding moved to an existing issue named in the answer, without the outcome line"),
+    ("other-said-tracked", "a thread with no defect category moved to an existing issue named in the answer"),
     ("tracked", "tracked in an existing issue: skip"),
     ("quality-deferred", "quality or performance point left for the release quality pass"),
     ("quality", "quality or performance point"),
@@ -91,9 +93,13 @@ SAID_FIXED = re.compile(
 SAID_REJECTED = re.compile(
     r"^\W*(?:no[,.:;]\s|there is no|false positive)"
     r"|\b(?:no change|not changing|kept as is|left as is|not a bug|not an issue|not applicable|won'?t fix|wontfix"
-    r"|is intended|by design|is deliberate|on purpose|works as intended)\b",
+    r"|is intended|by design|is deliberate|on purpose|works as intended|not changed|left as (?:on|it is|is)"
+    r"|leaves? it as it is|does(?:n't| not) hold|not a regression)\b",
     re.I,
 )
+# An answer that moves the point elsewhere; with an issue named, it is tracked informally.
+MOVED = re.compile(r"\bmoved (?:out|to|into)\b|\btracked (?:in|by|as|at)\b|\bfiled (?:as|in)\b|\bopened #", re.I)
+ISSUE_REF = re.compile(r"(?:github\.com/[\w.-]+/[\w.-]+/issues/|(?<![\w/&])#)([1-9][0-9]{2,6})\b")
 ADDRESSED = re.compile(r"Addressed in commits?", re.I)  # CodeRabbit's mark on its own finding
 
 
@@ -175,24 +181,34 @@ def find_deferrals(arg, git_dir):
 
 
 def resolve_point(repo, ref, now):
-    """A tag, branch or commit becomes its commit's time and sha; an ISO date stays a time."""
+    """A tag, branch or commit becomes a time and a sha; an ISO date stays a time.
+
+    For a commit a pull request merged (a release tag is usually one), the time is that pull
+    request's merged_at, which the range compares with. The commit's own date can be minutes
+    earlier when the merge queue rebuilds it, which would put a pull request on the wrong side.
+    """
     if ref in (None, "now"):
         return now, None
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ][\d:]+(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?", ref):
         moment = dt.datetime.fromisoformat(ref.replace("Z", "+00:00"))
         return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).astimezone(UTC), None
     commit = api(f"repos/{repo}/commits/{ref}")
-    return parse_time(commit["commit"]["committer"]["date"]), commit["sha"]
+    sha = commit["sha"]
+    for pr in api(f"repos/{repo}/commits/{sha}/pulls", missing_ok=True) or []:
+        if pr.get("merge_commit_sha") == sha and pr.get("merged_at"):
+            return parse_time(pr["merged_at"]), sha
+    return parse_time(commit["commit"]["committer"]["date"]), sha
 
 
 def merged_prs(repo, base, since, until):
-    """Merged pull requests into base with since <= merged_at < until."""
+    """Merged pull requests into base with since < merged_at <= until: the pull request at the
+    start of the range belongs to the release before it, the one at the end to this one."""
     found, page = [], 1
     while True:
         batch = api(f"repos/{repo}/pulls?state=closed&base={base}&sort=updated&direction=desc&per_page=100&page={page}") or []
         for pr in batch:
             merged = pr.get("merged_at")
-            if merged and since <= parse_time(merged) < until:
+            if merged and since < parse_time(merged) <= until:
                 found.append({
                     "number": pr["number"],
                     "title": pr.get("title") or "",
@@ -355,7 +371,7 @@ def classify(D, thread):
         informal = "said-fixed"
     elif SAID_REJECTED.search(latest):
         informal = "said-rejected"
-    elif deferred_words or deferral:
+    elif deferred_words or deferral or MOVED.search(latest):
         informal = "deferred"
     else:
         informal = None
@@ -403,6 +419,7 @@ def classify(D, thread):
         "bucket": bucket,
         "human_replies": len(human),
         "informal_answer": informal,
+        "said_refs": sorted({int(n) for n in ISSUE_REF.findall(latest)}),
         "coderabbit_addressed": addressed,
     }
 
@@ -489,17 +506,27 @@ def main():
     until, end_sha = resolve_point(args.repo, args.end, now)
     log(f"range: {args.start} ({iso(since)}) .. {args.end} ({iso(until)})")
 
-    prs = merged_prs(args.repo, args.base, since, until)
-    dropped, by_ancestry = [], False
-    if args.git_dir and start_sha:
-        inside = git_range(args.git_dir, start_sha, end_sha or f"origin/{args.base}")
-        if inside is not None:
-            by_ancestry = True
-            dropped = [pr["number"] for pr in prs if pr["merge_commit_sha"] not in inside]
-            prs = [pr for pr in prs if pr["merge_commit_sha"] in inside]
+    dropped, added, by_ancestry = [], [], False
+    inside = git_range(args.git_dir, start_sha, end_sha or f"origin/{args.base}") if args.git_dir and start_sha else None
+    if inside is None:
+        prs = merged_prs(args.repo, args.base, since, until)
+    else:
+        # Ancestry decides; the time window only bounds the listing, with a margin either side.
+        by_ancestry = True
+        margin = dt.timedelta(days=2)
+        listed = merged_prs(args.repo, args.base, since - margin, until + margin)
+        prs = [pr for pr in listed if pr["merge_commit_sha"] in inside]
+        in_window = {pr["number"] for pr in listed if since < parse_time(pr["merged_at"]) <= until}
+        dropped = sorted(in_window - {pr["number"] for pr in prs})
+        added = sorted({pr["number"] for pr in prs} - in_window)
+        if len(prs) != len(inside):
+            log(f"{len(inside)} commits in the range but {len(prs)} merged pull requests match them "
+                "(direct pushes, or merges outside the listing window)")
+        if dropped or added:
+            log(f"ancestry differs from merge time: left out {dropped}, taken in {added}")
     if args.pr:
         prs = [pr for pr in prs if pr["number"] in set(args.pr)]
-    log(f"{len(prs)} merged pull requests" + (f" ({len(dropped)} left out by ancestry)" if dropped else ""))
+    log(f"{len(prs)} merged pull requests" + (" (cut by ancestry)" if by_ancestry else " (cut by merge time)"))
 
     cutoff = None
     if args.outcome_check_pr:
@@ -554,13 +581,21 @@ def main():
             else:
                 thread["tracked_issue"] = int(match[1])
                 wanted.setdefault(int(match[1]), []).append(thread)
-    if wanted:
-        states = verify_tracked(args.repo, list(wanted), os.path.join(args.out, "issues.json"))
+    # An answer that left the point for later and names an issue that exists is tracked informally.
+    moved = [t for t in threads if t["bucket"] in ("defect-deferred", "deferred-no-outcome") and t["said_refs"]]
+    refs = set(wanted) | {n for t in moved for n in t["said_refs"]}
+    if refs:
+        states = verify_tracked(args.repo, sorted(refs), os.path.join(args.out, "issues.json"))
         for number, holders in wanted.items():
             for thread in holders:
                 thread["tracked_state"] = states.get(number)
                 if states.get(number) is None:
                     thread["bucket"] = "tracked-bad"
+        for thread in moved:
+            live = [n for n in thread["said_refs"] if states.get(n) is not None]
+            if live:
+                thread["said_tracked_issues"] = live
+                thread["bucket"] = "defect-said-tracked" if thread["bucket"] == "defect-deferred" else "other-said-tracked"
 
     def dump(name, rows):
         with open(os.path.join(args.out, name), "w", encoding="utf-8") as out:
@@ -606,7 +641,8 @@ def main():
         f"# Review threads, {args.repo}, {args.start} .. {args.end}",
         "",
         f"Range: merged into `{args.base}` from {iso(since)} to {iso(until)}"
-        + (f"; {len(dropped)} PRs left out by ancestry" if dropped else "") + ".",
+        + (f"; by ancestry, which left out {', '.join(f'#{n}' for n in dropped) or 'none'} and took in "
+           f"{', '.join(f'#{n}' for n in added) or 'none'} against merge time" if by_ancestry else "") + ".",
         f"Collected {iso(now)}. {len(prs)} pull requests, {len(threads)} inline threads, {len(notes)} review bodies and comments."
         + (f" **Failed to fetch:** {', '.join(f'#{n}' for n in failed)}." if failed else ""),
         "",

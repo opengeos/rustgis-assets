@@ -30,9 +30,15 @@ Options:
 | `--jobs` | Number of parallel downloads. The default is 4. |
 | `--refresh` | Downloads PRs again even when they are cached. |
 
-Raw API answers are cached in `OUT/raw/`, so a rerun only downloads what is new. Without full
-history, the range is cut by merge time alone, and the script says so. About 320 PRs take two
-minutes and about 1,500 API calls.
+The range holds the PRs merged after the one at `--from` and up to and including the one at
+`--to`. For a tag or commit, the script compares against the `merged_at` of the PR that merged
+it. It does not use the commit's own date, which the merge queue can set minutes earlier. With
+`--git-dir` and full history, git ancestry decides which PRs are in the range, and the summary
+lists any PR where ancestry and merge time disagree. Without full history, the range is cut by
+merge time alone, and the script says so.
+
+Raw API answers are cached in `OUT/raw/`, so a rerun only downloads what is new. About 320 PRs
+take two minutes and about 1,500 API calls.
 
 ## Output (in `--out`)
 
@@ -61,6 +67,7 @@ The table lists the buckets in reading order. "Defect" means a Claude finding wh
 | `uncategorized` | A CodeRabbit or human thread with no answer. |
 | `*-said-rejected`, `rejected` | Rejected, informally or formally. Check the reason on a sample. |
 | `*-said-fixed`, `fixed` | Fixed, informally or formally, or marked "Addressed" by CodeRabbit. Do a short check on main. |
+| `defect-said-tracked`, `other-said-tracked` | Moved to a follow-up whose issue, named in the answer, exists. This is tracked without the outcome line. |
 | `tracked`, `quality-deferred`, `quality` | Not read. |
 | `security-private` | Not read. These are counted only: they go to private vulnerability reporting, never to a public issue. |
 
@@ -70,5 +77,7 @@ The table lists the buckets in reading order. "Defect" means a Claude finding wh
   as edited by someone else, which errs the way CI's check does.
 - `resolved` and `outdated` come from a route that exists only in Claude Code cloud sessions
   (`pulls/N/ccr/review_threads`). Elsewhere these columns are empty.
+- On 54 PRs merged after #4649, the threads the script would flag for a missing outcome matched
+  the advisories in CI's merge-queue logs exactly: 113 of 113.
 - Informal answers are recognised by patterns. A wrong sort moves a thread between buckets, never
   out of the output.
