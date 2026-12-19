@@ -17,6 +17,7 @@ url:    https://assets.rustgis.app/images/hero.webp
 | `images/` | Screenshots, logos and other images         |
 | `data/`   | Sample datasets (Natural Earth GeoJSON) and the data cube catalog |
 | `fonts/`  | Language fallback fonts (Noto Sans and Vazirmatn, OFL) |
+| `scripts/` | Maintenance scripts: `worldviews.py`, and `review-sweep/` to collect the review threads of a release |
 
 ## Adding files
 
